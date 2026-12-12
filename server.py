@@ -107,6 +107,12 @@ active_sessions = {}
 # { user_id: NewClient }  — one neonize client per user
 wa_clients: dict[str, NewClient] = {}
 
+# { user_id: threading.Event } — set once that user's pairing client is connected
+# to WhatsApp and showing its first QR. That moment is also when requesting a
+# phone-number pairing code becomes possible (PairPhone needs a live, not-yet-
+# logged-in connection), so the pair-phone endpoint waits on it.
+wa_pair_ready: dict[str, threading.Event] = {}
+
 # { user_id: [asyncio.Queue, ...] }  — SSE queues per user
 wa_sse_queues: dict[str, list[asyncio.Queue]] = {}
 wa_sse_lock = threading.Lock()
@@ -562,7 +568,8 @@ def _check_ai_test_limit(user_id: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _create_neonize_client(user_id: str, bot_row_id: str,
-                            welcome_message: str, tmp_dir: str) -> NewClient:
+                            welcome_message: str, tmp_dir: str,
+                            ready_event: threading.Event | None = None) -> NewClient:
     """
     Build a neonize NewClient wired up with QR and Connected handlers
     (pairing only — see the note above about replies). The session file lives in tmp_dir/whatsapp_session.sqlite3.
@@ -576,6 +583,8 @@ def _create_neonize_client(user_id: str, bot_row_id: str,
     @client.qr
     def on_qr(_c: NewClient, qr_data: bytes) -> None:
         print(f"📲 [WA] QR generated for user {user_id}")
+        if ready_event is not None:
+            ready_event.set()      # connected + waiting to be paired → a code can be requested now
         try:
             b64_png = _qr_bytes_to_base64_png(qr_data)
             _broadcast_to_user(user_id, f"QR:{b64_png}")
@@ -633,7 +642,9 @@ async def whatsapp_connect(request: Request, current_user: dict = Depends(get_cu
       1. Create a row in telegram_bot (status='pending')
       2. Try to restore a saved session from Supabase
       3. If no session → neonize generates QR → SSE streams it to browser
-      4. After scan → session saved back to Supabase automatically
+         (the customer can instead request a phone-number pairing code via
+         POST /api/whatsapp/pair-phone — same client, same SSE success event)
+      4. After scan / code entry → session saved back to Supabase automatically
     """
     try:
         body            = await request.json()
@@ -720,6 +731,7 @@ async def whatsapp_connect(request: Request, current_user: dict = Depends(get_cu
             except Exception:
                 pass
             del wa_clients[user_id]
+        wa_pair_ready.pop(user_id, None)
 
         # ── Step 3: Temp dir for session file ───────────────────────────────
         tmp_dir = tempfile.mkdtemp(prefix=f"wa_session_{user_id}_")
@@ -730,7 +742,9 @@ async def whatsapp_connect(request: Request, current_user: dict = Depends(get_cu
             # neonize will auto-detect the sqlite file and skip QR if valid
 
         # ── Step 5: Build and start neonize client ───────────────────────────
-        client = _create_neonize_client(user_id, bot_row_id, formatted_message, tmp_dir)
+        ready_event = threading.Event()
+        wa_pair_ready[user_id] = ready_event
+        client = _create_neonize_client(user_id, bot_row_id, formatted_message, tmp_dir, ready_event)
         wa_clients[user_id] = client
 
         thread = threading.Thread(
@@ -754,6 +768,102 @@ async def whatsapp_connect(request: Request, current_user: dict = Depends(get_cu
     except Exception as error:
         print(f"❌ [WA CONNECT ERROR]: {error}")
         raise HTTPException(status_code=500, detail=str(error))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 📱 WhatsApp — link by phone number (pairing code) instead of scanning the QR
+# ─────────────────────────────────────────────────────────────────────────────
+# The QR and the code come from the SAME pairing client: the customer sees the
+# QR as before, and can ALSO type their number to get an 8-character code to
+# enter in WhatsApp → Linked devices → Link with phone number instead. Success
+# arrives through the same SSE stream ("CONNECTED") either way.
+
+# Whether WhatsApp should also push a "link this device?" notification to the
+# phone. Off on purpose: pairing codes are a known scam tool (someone asks the
+# victim to type a code), and a push notification makes that easier. The UI
+# tells the customer which menu to open instead.
+WA_PAIR_PUSH_NOTIFICATION = False
+WA_PAIR_READY_TIMEOUT = 20      # seconds to wait for the connection to become pairable
+
+_pair_calls: dict = {}
+_PAIR_LIMIT, _PAIR_WINDOW = 5, 600          # 5 code requests per 10 minutes per user
+_pair_in_flight: set = set()
+
+
+def _check_pair_limit(user_id: str) -> None:
+    import time as _time
+    now = _time.monotonic()
+    stamps = [t for t in _pair_calls.get(user_id, []) if now - t < _PAIR_WINDOW]
+    if len(stamps) >= _PAIR_LIMIT:
+        _pair_calls[user_id] = stamps
+        raise HTTPException(status_code=429, detail="Too many code requests — please wait a few minutes and try again")
+    stamps.append(now)
+    _pair_calls[user_id] = stamps
+
+
+def _normalize_phone(raw) -> str:
+    """Digits only, with country code (WhatsApp's international format)."""
+    text = str(raw or '').strip()
+    digits = re.sub(r'\D', '', text)
+    if text.startswith('00'):                 # 0020100... → 20100...
+        digits = digits[2:]
+    if not digits:
+        raise HTTPException(status_code=400, detail="Please enter your WhatsApp phone number")
+    if digits.startswith('0'):
+        raise HTTPException(
+            status_code=400,
+            detail="Include your country code and drop the leading 0 (for example 20 for Egypt: 2010…)")
+    if not 8 <= len(digits) <= 15:
+        raise HTTPException(status_code=400, detail="That phone number doesn't look right — use your full number with the country code")
+    return digits
+
+
+def _format_pair_code(code) -> str:
+    raw = re.sub(r'[^A-Za-z0-9]', '', str(code or '')).upper()
+    return f"{raw[:4]}-{raw[4:]}" if len(raw) == 8 else str(code or '')
+
+
+@app.post("/api/whatsapp/pair-phone")
+async def whatsapp_pair_phone(request: Request, current_user: dict = Depends(get_current_user)):
+    """
+    Body: {"phone": "201001234567"}  →  {"success": true, "code": "H7J4-6CTZ"}
+
+    Requires the customer's pairing client to be running (started by
+    /api/whatsapp/connect). The code is short-lived — if it expires, the
+    customer just asks for a new one.
+    """
+    user_id = current_user['id']
+    body = await request.json()
+    phone = _normalize_phone(body.get('phone'))
+
+    client = wa_clients.get(user_id)
+    ready = wa_pair_ready.get(user_id)
+    if client is None or ready is None:
+        raise HTTPException(status_code=409, detail="Start the WhatsApp connection first, then request a code")
+
+    _check_pair_limit(user_id)          # only counts well-formed requests
+    if user_id in _pair_in_flight:
+        raise HTTPException(status_code=409, detail="A code request is already in progress")
+    _pair_in_flight.add(user_id)
+    try:
+        # Wait (off the event loop) until the client is connected and pairable.
+        if not await asyncio.to_thread(ready.wait, WA_PAIR_READY_TIMEOUT):
+            raise HTTPException(status_code=503, detail="WhatsApp isn't ready yet — please try again in a few seconds")
+        try:
+            code = await asyncio.to_thread(client.PairPhone, phone, WA_PAIR_PUSH_NOTIFICATION)
+        except Exception as e:
+            msg = str(e)
+            print(f"❌ [WA PAIR] PairPhone failed for user {user_id} (number ending {phone[-3:]}): {msg}")
+            if 'invalid' in msg.lower() or 'phone' in msg.lower():
+                raise HTTPException(status_code=400, detail="WhatsApp didn't accept that number — check the country code and digits")
+            raise HTTPException(status_code=502, detail="WhatsApp couldn't create a code right now — please try again in a moment")
+        formatted = _format_pair_code(code)
+        if not formatted:
+            raise HTTPException(status_code=502, detail="WhatsApp couldn't create a code right now — please try again in a moment")
+        print(f"🔢 [WA PAIR] Code issued for user {user_id} (number ending {phone[-3:]})")
+        return {'success': True, 'code': formatted}
+    finally:
+        _pair_in_flight.discard(user_id)
 
 
 @app.get("/api/whatsapp/qr-stream")
@@ -1162,6 +1272,7 @@ async def delete_bot(bot_id: str, current_user: dict = Depends(get_current_user)
         except Exception:
             pass
         del wa_clients[user_id]
+    wa_pair_ready.pop(user_id, None)
 
     return {'success': True}
 
