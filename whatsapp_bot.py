@@ -34,6 +34,11 @@ from typing import Optional
 from neonize import NewClient
 from neonize.events import ConnectedEv, MessageEv
 from neonize.proto.Neonize_pb2 import JID
+try:
+    from neonize.utils.enum import ChatPresence, ChatPresenceMedia
+    _TYPING_SUPPORTED = True
+except Exception:       # very old neonize without chat-presence support: the bot works, just no "typing…"
+    _TYPING_SUPPORTED = False
 from supabase import create_client, Client, acreate_client, AsyncClient
 from dotenv import load_dotenv
 
@@ -404,72 +409,114 @@ async def send_section_4(client: NewClient, jid: JID, menu_data: dict) -> None:
 
 
 # =============================================================================
-# Core Async Message Handler
+# "typing…" indicator
 # =============================================================================
+# While a reply is being prepared (Gemini thinking, or the human-like REPLY_DELAY
+# of the welcome/number bots) the customer sees "typing…" in the chat. It starts
+# in the BACKGROUND (never delays the reply), is refreshed every few seconds,
+# and is cleared when the reply has been sent — even if something fails.
+#
+# We deliberately do NOT send an "available/online" presence: on a linked device
+# that can make WhatsApp stop notifying the owner's main phone.
 
-async def handle_message_async(client: NewClient, msg: MessageEv,
-                                bot_id: str, phone: str) -> None:
-    """
-    Full async handler — mirrors handle_message() in auto_reply_bot.py exactly.
-    Runs inside the bot's dedicated asyncio event loop — never blocks neonize.
+TYPING_REFRESH_SECONDS = 8     # re-send "typing…" this often while waiting (adjustable)
+TYPING_MAX_SECONDS     = 60    # safety cap: never keep "typing…" alive longer than this
 
-    Navigation state machine:
-      'main'      → user sees main menu, expects 1/2/3/4
-      'section_1' → user in section 1,  expects 2/3/4/0
-      'section_2' → user in section 2,  expects 3/4/0
-      'section_3' → user in section 3,  expects 4/0
-      'section_4' → user in section 4,  expects 0
-    """
+_typing_state_lock = threading.Lock()
+_typing_count: dict = {}       # chat key -> number of replies currently being prepared
+_typing_io_locks: dict = {}    # chat key -> lock serialising presence calls for that chat
+_typing_bg_tasks: set = set()  # keeps fire-and-forget tasks alive until they finish
+_typing_error_logged = False
 
-    # ── 1. Private-only filter ────────────────────────────────────────────────
-    if not _is_private_message(msg):
-        return
 
-    # ── 1b. Stale-message guard (Timestamp Filter) ──────────────────────────
-    msg_time = _get_message_timestamp(msg)
-    if msg_time is not None:
-        if msg_time < PROCESS_START_TIME:
-            print(f"[WhatsApp] ⏭ skipping message from before bot start ({msg_time.isoformat()})")
-            return
-        age_seconds = (datetime.now(timezone.utc) - msg_time).total_seconds()
-        if age_seconds > MAX_MESSAGE_AGE_SECONDS:
-            print(f"[WhatsApp] ⏭ skipping stale message ({age_seconds:.0f}s old)")
-            return
-    else:
-        # See the warning in _get_message_timestamp()'s docstring — this
-        # means the timestamp field shape wasn't recognized. Doesn't block
-        # the message (fails safe), but flags that this needs a look.
-        print("[WhatsApp] ⚠ could not read message timestamp — processing anyway, see _get_message_timestamp()")
-
-    sender_id = _get_sender_id(msg)
-    msg_text  = _extract_text(msg).strip()
-    reply_jid = _get_reply_jid(msg)
-
-    print(f"[WhatsApp] New message from +{sender_id}: '{msg_text}'")
-
-    if not reply_jid:
-        return
-
-    # ── 2. Fresh DB read on every message ────────────────────────────────────
+def _typing_chat_key(bot_id: str, jid) -> tuple:
     try:
-        result = (
-            supabase.table('telegram_bot')
-            .select('id, welcome_message, bot_type, status, watermark, gemini_api_key, ai_role, ai_tone, ai_human_contact, ai_memory_enabled')
-            .eq('id', bot_id)
-            .limit(1)
-            .execute()
+        return (bot_id, bytes(jid.SerializeToString()))
+    except Exception:
+        return (bot_id, repr(jid))
+
+
+def _typing_presence_call(client, jid, key, want_composing: bool) -> None:
+    """Runs in a worker thread (neonize's call is a blocking network round trip).
+    Sends only if the desired state is still current — so a stale "typing"
+    can never be sent after the matching "paused"."""
+    with _typing_state_lock:
+        io_lock = _typing_io_locks.setdefault(key, threading.Lock())
+    with io_lock:
+        with _typing_state_lock:
+            composing_wanted = _typing_count.get(key, 0) > 0
+        if composing_wanted != want_composing:
+            return
+        client.send_chat_presence(
+            jid,
+            ChatPresence.CHAT_PRESENCE_COMPOSING if want_composing else ChatPresence.CHAT_PRESENCE_PAUSED,
+            ChatPresenceMedia.CHAT_PRESENCE_MEDIA_TEXT,
         )
-    except Exception as e:
-        print(f"  ✗ DB error: {e}")
-        return
 
-    if not result.data:
-        return
 
-    row = result.data[0]
-    if row.get('status') != 'active':
-        return
+class _TypingIndicator:
+    """
+        async with _TypingIndicator(client, jid, bot_id):
+            ...prepare and send the reply...
 
+    Never raises and never blocks the reply: every presence call runs off the
+    event loop, and any error is swallowed (logged once per process)."""
+
+    def __init__(self, client, jid, bot_id: str, enabled: bool = True):
+        self.client, self.jid = client, jid
+        self.key = _typing_chat_key(bot_id, jid)
+        self.enabled = bool(enabled and _TYPING_SUPPORTED and jid is not None)
+        self._task = None
+
+    async def _presence(self, want_composing: bool) -> None:
+        global _typing_error_logged
+        try:
+            await asyncio.get_running_loop().run_in_executor(
+                None, _typing_presence_call, self.client, self.jid, self.key, want_composing)
+        except Exception as e:
+            if not _typing_error_logged:
+                _typing_error_logged = True
+                print(f"[WhatsApp] ⚠ typing indicator unavailable ({e}) — replies are unaffected; "
+                      "further typing errors are not logged")
+
+    async def _keep_typing(self) -> None:
+        started = time.monotonic()
+        while time.monotonic() - started < TYPING_MAX_SECONDS:
+            await self._presence(True)
+            await asyncio.sleep(TYPING_REFRESH_SECONDS)
+
+    async def __aenter__(self):
+        if not self.enabled:
+            return self
+        with _typing_state_lock:
+            _typing_count[self.key] = _typing_count.get(self.key, 0) + 1
+        self._task = asyncio.create_task(self._keep_typing())     # runs in the background
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if not self.enabled:
+            return False
+        if self._task is not None:
+            self._task.cancel()
+        with _typing_state_lock:
+            remaining = _typing_count.get(self.key, 1) - 1
+            if remaining <= 0:
+                _typing_count.pop(self.key, None)
+            else:
+                _typing_count[self.key] = remaining
+        if remaining <= 0:
+            # Last reply for this chat is done → clear "typing…". Fire and forget.
+            task = asyncio.create_task(self._presence(False))
+            _typing_bg_tasks.add(task)
+            task.add_done_callback(_typing_bg_tasks.discard)
+        return False
+
+
+async def _dispatch_reply(client: NewClient, reply_jid: JID, bot_id: str, sender_id: str,
+                          msg_text: str, row: dict) -> None:
+    """Choose the reply for this bot's type (AI / welcome / number menu) and send it.
+    Split out of handle_message_async so that all three bot types run inside the
+    same "typing…" indicator."""
     # watermark: TRUE (or missing/NULL) -> append; only an explicit FALSE
     # in the DB turns it off (flip it manually after a customer upgrades).
     watermark_on    = row.get('watermark') is not False
@@ -541,6 +588,80 @@ async def handle_message_async(client: NewClient, msg: MessageEv,
     # ── Global rule: anything else (random text/numbers) → main menu ─────────
     user_states[bot_id][sender_id] = 'main'
     await send_main_menu(client, reply_jid, menu_data)
+
+
+# =============================================================================
+# Core Async Message Handler
+# =============================================================================
+
+async def handle_message_async(client: NewClient, msg: MessageEv,
+                                bot_id: str, phone: str) -> None:
+    """
+    Full async handler — mirrors handle_message() in auto_reply_bot.py exactly.
+    Runs inside the bot's dedicated asyncio event loop — never blocks neonize.
+
+    Navigation state machine:
+      'main'      → user sees main menu, expects 1/2/3/4
+      'section_1' → user in section 1,  expects 2/3/4/0
+      'section_2' → user in section 2,  expects 3/4/0
+      'section_3' → user in section 3,  expects 4/0
+      'section_4' → user in section 4,  expects 0
+    """
+
+    # ── 1. Private-only filter ────────────────────────────────────────────────
+    if not _is_private_message(msg):
+        return
+
+    # ── 1b. Stale-message guard (Timestamp Filter) ──────────────────────────
+    msg_time = _get_message_timestamp(msg)
+    if msg_time is not None:
+        if msg_time < PROCESS_START_TIME:
+            print(f"[WhatsApp] ⏭ skipping message from before bot start ({msg_time.isoformat()})")
+            return
+        age_seconds = (datetime.now(timezone.utc) - msg_time).total_seconds()
+        if age_seconds > MAX_MESSAGE_AGE_SECONDS:
+            print(f"[WhatsApp] ⏭ skipping stale message ({age_seconds:.0f}s old)")
+            return
+    else:
+        # See the warning in _get_message_timestamp()'s docstring — this
+        # means the timestamp field shape wasn't recognized. Doesn't block
+        # the message (fails safe), but flags that this needs a look.
+        print("[WhatsApp] ⚠ could not read message timestamp — processing anyway, see _get_message_timestamp()")
+
+    sender_id = _get_sender_id(msg)
+    msg_text  = _extract_text(msg).strip()
+    reply_jid = _get_reply_jid(msg)
+
+    print(f"[WhatsApp] New message from +{sender_id}: '{msg_text}'")
+
+    if not reply_jid:
+        return
+
+    # ── 2. Fresh DB read on every message ────────────────────────────────────
+    try:
+        result = (
+            supabase.table('telegram_bot')
+            .select('id, welcome_message, bot_type, status, watermark, gemini_api_key, ai_role, ai_tone, ai_human_contact, ai_memory_enabled')
+            .eq('id', bot_id)
+            .limit(1)
+            .execute()
+        )
+    except Exception as e:
+        print(f"  ✗ DB error: {e}")
+        return
+
+    if not result.data:
+        return
+
+    row = result.data[0]
+    if row.get('status') != 'active':
+        return
+
+    # ── 3. "typing…" while the reply is prepared, for every bot type ─────────────
+    # (an AI bot gets nothing to answer for a media-only message, so no typing there)
+    show_typing = not (row.get('bot_type') == 'ai_bot' and not msg_text)
+    async with _TypingIndicator(client, reply_jid, bot_id, enabled=show_typing):
+        await _dispatch_reply(client, reply_jid, bot_id, sender_id, msg_text, row)
 
 
 # =============================================================================
