@@ -1,4 +1,6 @@
 from telethon import TelegramClient, events
+from telethon.tl.functions.messages import SetTypingRequest
+from telethon.tl.types import SendMessageTypingAction, SendMessageCancelAction
 from telethon.sessions import StringSession
 from supabase import create_client, Client, acreate_client, AsyncClient
 from dotenv import load_dotenv
@@ -235,6 +237,169 @@ async def send_section_4(event, menu_data):
 # ============================================
 # Create one bot handler for a single record
 # ============================================
+# =============================================================================
+# "typing…" indicator
+# =============================================================================
+# While a reply is being prepared (Gemini thinking, or the human-like REPLY_DELAY
+# of the welcome/number bots) the customer sees "typing…" in the chat. It starts
+# in the BACKGROUND (never delays the reply), is refreshed every few seconds
+# (Telegram clears it after ~5 s), and is cleared when the reply has been sent —
+# even if something fails.
+#
+# These bots are Telethon user sessions (MTProto), so the equivalent of the Bot
+# API's sendChatAction is messages.SetTypingRequest. Telethon's own
+# `client.action()` is not used on purpose: it can raise while entering, only
+# swallows ConnectionError, has no time cap, and does not handle overlapping
+# messages in the same chat.
+
+TYPING_REFRESH_SECONDS = 4     # Telegram's "typing…" lasts ~5 s, so re-send before that
+TYPING_MAX_SECONDS     = 60    # safety cap: never keep "typing…" alive longer than this
+
+_typing_count: dict = {}       # (bot_id, chat_id) -> replies currently being prepared
+_typing_bg_tasks: set = set()  # keeps fire-and-forget tasks alive until they finish
+_typing_error_logged = False   # log the first typing error only (not one per refresh)
+
+
+class _TypingIndicator:
+    """
+        async with _TypingIndicator(client, event, bot_id):
+            ...prepare and send the reply...
+
+    Never raises and never blocks the reply: all Telegram calls happen in a
+    background task and every error is swallowed (logged once per process)."""
+
+    def __init__(self, client, event, bot_id, enabled: bool = True):
+        self.client, self.event = client, event
+        self.key = (str(bot_id), getattr(event, 'chat_id', None))
+        self.enabled = bool(enabled)
+        self._task = None
+        self._peer = None
+        self._typing_requested = False     # becomes True once a "typing" request was attempted
+
+    async def _send(self, action) -> None:
+        global _typing_error_logged
+        try:
+            if isinstance(action, SendMessageTypingAction):
+                self._typing_requested = True
+            if self._peer is None:
+                # Usually already cached from the incoming update; resolved here
+                # (in the background) so it can never delay the reply.
+                self._peer = await self.event.get_input_chat()
+            await self.client(SetTypingRequest(peer=self._peer, action=action))
+        except Exception as e:      # CancelledError is not an Exception subclass → still propagates
+            if not _typing_error_logged:
+                _typing_error_logged = True
+                print(f"[Telegram] ⚠ typing indicator unavailable ({e}) — replies are unaffected; "
+                      "further typing errors are not logged")
+
+    async def _keep_typing(self) -> None:
+        started = time.monotonic()
+        while time.monotonic() - started < TYPING_MAX_SECONDS:
+            await self._send(SendMessageTypingAction())
+            await asyncio.sleep(TYPING_REFRESH_SECONDS)
+
+    async def __aenter__(self):
+        if not self.enabled:
+            return self
+        _typing_count[self.key] = _typing_count.get(self.key, 0) + 1
+        self._task = asyncio.create_task(self._keep_typing())      # runs in the background
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if not self.enabled:
+            return False
+        if self._task is not None:
+            self._task.cancel()
+        remaining = _typing_count.get(self.key, 1) - 1
+        if remaining <= 0:
+            _typing_count.pop(self.key, None)
+            # Last reply for this chat is done → clear "typing…" (only if one was ever
+            # requested: a reply that finishes instantly never needs clearing).
+            # Fire and forget.
+            if self._typing_requested:
+                task = asyncio.create_task(self._send(SendMessageCancelAction()))
+                _typing_bg_tasks.add(task)
+                task.add_done_callback(_typing_bg_tasks.discard)
+        else:
+            _typing_count[self.key] = remaining
+        return False
+
+
+async def _dispatch_reply(event, bot_id, sender_id, msg_text, row, phone) -> None:
+    """Choose the reply for this bot's type (AI / welcome / number menu) and send it.
+    Split out of the handler so that all three bot types run inside the same
+    "typing…" indicator."""
+    # watermark: TRUE (or missing/NULL) -> append; only an explicit FALSE
+    # in the DB turns it off (flip it manually after a customer upgrades).
+    watermark_on    = row.get('watermark') is not False
+    bot_type        = row.get('bot_type', 'welcome_bot')
+    welcome_message = row.get('welcome_message', '')
+    state           = user_states[bot_id].get(sender_id, 'main')
+
+    print(f"[Bot {phone}] 📋 Type: {bot_type} | State: {state}")
+
+    # ── AI BOT (Gemini, customer's own key) ─────────────────────
+    # Must come before the welcome/number-bot logic: anything that is not
+    # 'welcome_bot' falls through to the number-bot menu below.
+    if bot_type == 'ai_bot':
+        started = time.monotonic()
+        reply = await ai_engine.generate_reply(
+            bot_id         = bot_id,
+            sender_id      = sender_id,
+            user_text      = msg_text,
+            encrypted_key  = row.get('gemini_api_key'),
+            company_info   = welcome_message,
+            role           = row.get('ai_role'),
+            tone           = row.get('ai_tone'),
+            human_contact  = row.get('ai_human_contact') or '',
+            memory_enabled = row.get('ai_memory_enabled') is not False,
+        )
+        if reply is None:       # empty/media-only message, or sender over the rate limit
+            return
+        # Gemini already took a moment — only wait out the REMAINING part of
+        # the usual human-like delay instead of stacking a full extra one.
+        remaining = max(0.0, REPLY_DELAY - (time.monotonic() - started))
+        await send_delayed(event, reply, delay=remaining, watermark=watermark_on)
+        return
+
+    # ── WELCOME BOT ─────────────────────────────────────────────
+    if bot_type == 'welcome_bot':
+        await send_delayed(event, welcome_message, watermark=watermark_on)
+        return
+
+    # ── NUMBER BOT — Universal Navigation (identical to WhatsApp) ──
+    menu_data = parse_numbot_menu(welcome_message)
+    menu_data['watermark'] = watermark_on
+
+    _sections = {
+        '1': ('section_1', send_section_1),
+        '2': ('section_2', send_section_2),
+        '3': ('section_3', send_section_3),
+        '4': ('section_4', send_section_4),
+    }
+
+    # Rule 1: 1/2/3/4 → jump to that section from ANYWHERE
+    if msg_text in _sections:
+        new_state, fn = _sections[msg_text]
+        if msg_text in menu_data['main_menu']:
+            user_states[bot_id][sender_id] = new_state
+            await fn(event, menu_data)
+        else:
+            user_states[bot_id][sender_id] = 'main'
+            await send_main_menu(event, menu_data)
+        return
+
+    # Rule 2: 0 or greeting keywords → reset to main menu
+    if msg_text == '0' or msg_text.lower() in ['start', 'hi', 'hello', '/start', 'hey', 'help']:
+        user_states[bot_id][sender_id] = 'main'
+        await send_main_menu(event, menu_data)
+        return
+
+    # Rule 3: first message OR any unknown input → show main menu
+    user_states[bot_id][sender_id] = 'main'
+    await send_main_menu(event, menu_data)
+
+
 def make_handler(bot_record):
     bot_id = bot_record.get('id')
     encrypted_session = bot_record.get('Send Code', '')
@@ -331,75 +496,11 @@ def make_handler(bot_record):
             print(f"[Bot {phone}] ⏸️ Bot is no longer active")
             return
 
-        # watermark: TRUE (or missing/NULL) -> append; only an explicit FALSE
-        # in the DB turns it off (flip it manually after a customer upgrades).
-        watermark_on    = row.get('watermark') is not False
-        bot_type        = row.get('bot_type', 'welcome_bot')
-        welcome_message = row.get('welcome_message', '')
-        state           = user_states[bot_id].get(sender_id, 'main')
-
-        print(f"[Bot {phone}] 📋 Type: {bot_type} | State: {state}")
-
-        # ── AI BOT (Gemini, customer's own key) ─────────────────────
-        # Must come before the welcome/number-bot logic: anything that is not
-        # 'welcome_bot' falls through to the number-bot menu below.
-        if bot_type == 'ai_bot':
-            started = time.monotonic()
-            reply = await ai_engine.generate_reply(
-                bot_id         = bot_id,
-                sender_id      = sender_id,
-                user_text      = msg_text,
-                encrypted_key  = row.get('gemini_api_key'),
-                company_info   = welcome_message,
-                role           = row.get('ai_role'),
-                tone           = row.get('ai_tone'),
-                human_contact  = row.get('ai_human_contact') or '',
-                memory_enabled = row.get('ai_memory_enabled') is not False,
-            )
-            if reply is None:       # empty/media-only message, or sender over the rate limit
-                return
-            # Gemini already took a moment — only wait out the REMAINING part of
-            # the usual human-like delay instead of stacking a full extra one.
-            remaining = max(0.0, REPLY_DELAY - (time.monotonic() - started))
-            await send_delayed(event, reply, delay=remaining, watermark=watermark_on)
-            return
-
-        # ── WELCOME BOT ─────────────────────────────────────────────
-        if bot_type == 'welcome_bot':
-            await send_delayed(event, welcome_message, watermark=watermark_on)
-            return
-
-        # ── NUMBER BOT — Universal Navigation (identical to WhatsApp) ──
-        menu_data = parse_numbot_menu(welcome_message)
-        menu_data['watermark'] = watermark_on
-
-        _sections = {
-            '1': ('section_1', send_section_1),
-            '2': ('section_2', send_section_2),
-            '3': ('section_3', send_section_3),
-            '4': ('section_4', send_section_4),
-        }
-
-        # Rule 1: 1/2/3/4 → jump to that section from ANYWHERE
-        if msg_text in _sections:
-            new_state, fn = _sections[msg_text]
-            if msg_text in menu_data['main_menu']:
-                user_states[bot_id][sender_id] = new_state
-                await fn(event, menu_data)
-            else:
-                user_states[bot_id][sender_id] = 'main'
-                await send_main_menu(event, menu_data)
-            return
-
-        # Rule 2: 0 or greeting keywords → reset to main menu
-        if msg_text == '0' or msg_text.lower() in ['start', 'hi', 'hello', '/start', 'hey', 'help']:
-            user_states[bot_id][sender_id] = 'main'
-            await send_main_menu(event, menu_data)
-            return
-
-        # Rule 3: first message OR any unknown input → show main menu
-        user_states[bot_id][sender_id] = 'main'
-        await send_main_menu(event, menu_data)
+        # ── "typing…" while the reply is prepared, for every bot type ─────────
+        # (an AI bot has nothing to answer for a media-only message, so no typing there)
+        show_typing = not (row.get('bot_type') == 'ai_bot' and not msg_text)
+        async with _TypingIndicator(client, event, bot_id, enabled=show_typing):
+            await _dispatch_reply(event, bot_id, sender_id, msg_text, row, phone)
 
     return client
 
@@ -694,3 +795,4 @@ if __name__ == '__main__':
         asyncio.run(run_all_bots())
     except KeyboardInterrupt:
         print("\n  Shutting down...")
+
