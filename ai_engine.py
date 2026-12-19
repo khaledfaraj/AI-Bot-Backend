@@ -10,11 +10,18 @@ telegram_bot.gemini_api_key via session_crypto). Gemini usage is billed to /
 limited by the customer's own Google project, never the platform's.
 
 Setup (.env — all optional):
-    GEMINI_MODEL           model name, default: gemini-3.5-flash
-                           (Google renames/retires models often — if replies
-                           start failing with "model_unavailable" in the logs,
-                           check AI Studio for the current free-tier model and
-                           change this value; no code change needed)
+    GEMINI_MODEL           model name, default: gemini-3.5-flash-lite
+                           IMPORTANT: free-tier limits are PER MODEL. In Oct 2026
+                           gemini-3.5-flash-lite allowed ~15 requests/min and ~500
+                           requests/day, while gemini-3.5-flash allowed only
+                           5/min and 20/day — a bot on the latter runs out of
+                           quota after a handful of chats and then answers with
+                           the generic "temporary error" message. Google changes
+                           these limits without notice: check AI Studio.
+    GEMINI_FALLBACK_MODEL  second model tried when the main one is out of quota,
+                           overloaded or missing (each model has its own quota).
+                           default: gemini-3.1-flash-lite. Set it to nothing to
+                           disable the fallback.
     GEMINI_THINKING_LEVEL  default: low. Set it to an empty value to stop
                            sending the thinkingConfig field (needed if you
                            switch to a model that rejects it).
@@ -37,7 +44,9 @@ from session_crypto import decrypt_text
 
 # ── Gemini endpoint / defaults ───────────────────────────────────────────
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-DEFAULT_MODEL = "gemini-3.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FALLBACK_MODEL = "gemini-3.1-flash-lite"
+MAX_INLINE_RETRY_WAIT = 8.0     # seconds: a per-minute 429 that clears this fast is waited out inline
 DEFAULT_THINKING_LEVEL = "low"
 
 # ── Limits (protect the customer's own free quota and the platform) ──────
@@ -215,33 +224,97 @@ def _build_payload(system_prompt: str, contents: list, max_tokens: int = MAX_OUT
     return payload
 
 
-async def _call_gemini(api_key: str, payload: dict):
-    """POST to Gemini. Returns (status_code, parsed_json_or_None).
-    status 0 means a network error/timeout. One retry for 5xx / network errors.
+_NO_THINKING_MODELS: set = set()    # models that rejected thinkingConfig (remembered per process)
+
+
+async def _post(api_key: str, model: str, payload: dict):
+    """One HTTP attempt. Returns (status_code, parsed_json_or_None); status 0 =
+    network error/timeout.
 
     A fresh AsyncClient is created per call on purpose: WhatsApp handlers run
     in their own threads with their own event loops, and an httpx client must
     not be shared across event loops."""
-    model = os.getenv('GEMINI_MODEL', DEFAULT_MODEL).strip() or DEFAULT_MODEL
     url = GEMINI_ENDPOINT.format(model=model)
     headers = {'x-goog-api-key': api_key, 'Content-Type': 'application/json'}
-
-    status, data = 0, None
-    for attempt in (1, 2):
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            resp = await client.post(url, headers=headers, json=payload)
         try:
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-            status = resp.status_code
-            try:
-                data = resp.json()
-            except Exception:
-                data = None
-        except (httpx.TimeoutException, httpx.TransportError):
-            status, data = 0, None
-        if status == 200 or (status not in (0, 500, 502, 503, 504)):
-            break
-        if attempt == 1:
-            await asyncio.sleep(1.0)
+            data = resp.json()
+        except Exception:
+            data = None
+        return resp.status_code, data
+    except (httpx.TimeoutException, httpx.TransportError):
+        return 0, None
+
+
+def _quota_info(data) -> dict:
+    """Pull quota details out of a Gemini 429 body (which model / which limit / when to retry)."""
+    info = {}
+    try:
+        for d in (data.get('error', {}).get('details') or []):
+            kind = str(d.get('@type', ''))
+            if kind.endswith('QuotaFailure'):
+                v = (d.get('violations') or [{}])[0]
+                info['quota_id'] = str(v.get('quotaId', ''))
+                info['model'] = str((v.get('quotaDimensions') or {}).get('model', ''))
+            elif kind.endswith('RetryInfo'):
+                delay = str(d.get('retryDelay', ''))
+                if delay.endswith('s'):
+                    info['retry_seconds'] = float(delay[:-1])
+    except Exception:
+        pass
+    return info
+
+
+def _without_thinking(payload: dict) -> dict:
+    cfg = {k: v for k, v in payload.get('generationConfig', {}).items() if k != 'thinkingConfig'}
+    return {**payload, 'generationConfig': cfg}
+
+
+async def _call_model(api_key: str, model: str, payload: dict):
+    """One model, with the retries that are worth doing inside a chat reply."""
+    if model in _NO_THINKING_MODELS:
+        payload = _without_thinking(payload)
+    status, data = await _post(api_key, model, payload)
+
+    # A model that doesn't understand thinkingConfig answers 400 — resend without it
+    # (and remember, so later calls skip it). Lets GEMINI_MODEL be switched safely.
+    if status == 400 and 'thinkingConfig' in payload.get('generationConfig', {}):
+        msg = _error_message(data).lower()
+        if 'thinking' in msg:
+            _NO_THINKING_MODELS.add(model)
+            print(f"[AI] ℹ {model} rejected thinkingConfig — sending without it from now on")
+            payload = _without_thinking(payload)
+            status, data = await _post(api_key, model, payload)
+
+    if status in (0, 500, 502, 503, 504):                 # overloaded / network blip → one quick retry
+        await asyncio.sleep(1.0)
+        status, data = await _post(api_key, model, payload)
+    elif status == 429:                                   # per-minute limit that clears fast → wait it out
+        wait = _quota_info(data).get('retry_seconds')
+        if wait is not None and wait <= MAX_INLINE_RETRY_WAIT:
+            await asyncio.sleep(wait + 0.5)
+            status, data = await _post(api_key, model, payload)
+    return status, data
+
+
+async def _call_gemini(api_key: str, payload: dict):
+    """Call the main model; if it is out of quota, overloaded or missing, try the
+    fallback model (its quota is separate). Returns (status, data); when both
+    fail, the MAIN model's error is returned (it is the one worth fixing)."""
+    primary = os.getenv('GEMINI_MODEL', DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    fallback = os.getenv('GEMINI_FALLBACK_MODEL', DEFAULT_FALLBACK_MODEL).strip()
+
+    status, data = await _call_model(api_key, primary, payload)
+    if status != 200 and fallback and fallback != primary and status in (404, 429, 500, 502, 503, 504):
+        info = _quota_info(data)
+        why = 'daily quota' if 'PerDay' in info.get('quota_id', '') else f'HTTP {status}'
+        print(f"[AI] ⚠ {primary} failed ({why}) — trying fallback model {fallback}")
+        s2, d2 = await _call_model(api_key, fallback, payload)
+        if s2 == 200:
+            return s2, d2
+        print(f"[AI] ❌ fallback model {fallback} failed too (HTTP {s2})")
     return status, data
 
 
@@ -250,6 +323,16 @@ def _error_message(data) -> str:
         return str(data['error']['message'])[:200]
     except Exception:
         return ''
+
+
+def _error_detail(data, api_key: str = '') -> str:
+    """Log-friendly error text: message + (for 429s) which limit/model/retry delay."""
+    text = _error_message(data)
+    info = _quota_info(data)
+    if info:
+        extra = ', '.join(f"{k}={v}" for k, v in info.items() if v not in ('', None))
+        text = f"{text} [{extra}]" if text else f"[{extra}]"
+    return text.replace(api_key, '***') if api_key else text
 
 
 def _classify_error(status: int, data) -> str:
@@ -269,6 +352,18 @@ def _classify_error(status: int, data) -> str:
     if status == 429:
         return 'quota_exceeded'
     return 'unavailable'
+
+
+def _empty_reason(data) -> str:
+    """Why an HTTP-200 answer had no text (blocked? ran out of tokens while thinking?)."""
+    try:
+        cand = (data.get('candidates') or [{}])[0]
+        block = (data.get('promptFeedback') or {}).get('blockReason')
+        usage = data.get('usageMetadata') or {}
+        return (f"finishReason={cand.get('finishReason')}, blockReason={block}, "
+                f"thoughtsTokens={usage.get('thoughtsTokenCount')}, outputTokens={usage.get('candidatesTokenCount')}")
+    except Exception:
+        return "unknown reason"
 
 
 def _extract_text(data) -> str:
@@ -340,13 +435,13 @@ async def generate_reply(
 
     if status != 200:
         code = _classify_error(status, data)
-        detail = _error_message(data).replace(api_key, '***')
+        detail = _error_detail(data, api_key)
         print(f"[AI {bot_id[:8]}] ❌ Gemini error: {code} (HTTP {status}) {detail}")
         return _fallback_message(human_contact)
 
     reply = _extract_text(data)
     if not reply:
-        print(f"[AI {bot_id[:8]}] ⚠ Gemini returned no text (blocked or empty answer)")
+        print(f"[AI {bot_id[:8]}] ⚠ Gemini returned no text — {_empty_reason(data)}")
         return _fallback_message(human_contact)
 
     reply = reply[:MAX_REPLY_CHARS]
@@ -382,6 +477,5 @@ async def test_api_key(api_key: str) -> dict:
 
     code = _classify_error(status, data)
     if code in ('bad_request', 'model_unavailable'):
-        detail = _error_message(data).replace(api_key, '***')
-        print(f"[AI test] ❌ {code} (HTTP {status}) {detail}")
+        print(f"[AI test] ❌ {code} (HTTP {status}) {_error_detail(data, api_key)}")
     return {'ok': code == 'quota_exceeded', 'code': code}
